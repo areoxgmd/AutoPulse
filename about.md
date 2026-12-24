@@ -1,3 +1,3 @@
 # Template Mod
 
-Edit about.md to change this
+Automatically add the default decoration blocks to your layout to start decorating without trouble
