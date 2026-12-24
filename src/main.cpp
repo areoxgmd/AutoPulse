@@ -453,7 +453,7 @@ protected:
         FLAlertLayer::create("Auto Deco", message, "OK")->show();
     }
 
-    bool init() {
+    bool init() override {
         if (!Popup::init(380.f, 270.f)) return false;
         this->setTitle("Auto Deco");
 
@@ -529,5 +529,108 @@ protected:
         this->addChild(sprite);
 
         auto window = CCDirector::get()->getWinSize();
-        this->setPosition(keepOnScreen({
- 
+        this->setPosition(keepOnSMod::get()->getSavedValue<float>("btn-x", window.width - 40.f),
+            Mod::get()->getSavedValue<float>("btn-y", window.height / 2)
+        }));
+        this->setTouchEnabled(true);
+        return true;
+    }
+
+    CCPoint keepOnScreen(CCPoint point) {
+        auto window = CCDirector::get()->getWinSize();
+        auto size = this->getContentSize();
+        return {
+            std::clamp(point.x, size.width / 2, window.width - size.width / 2),
+            std::clamp(point.y, size.height / 2, window.height - size.height / 2)
+        };
+    }
+
+    static bool isBlocked() {
+        CCNode* roots[] = {CCDirector::get()->getRunningScene(), LevelEditorLayer::get()};
+        for (auto root : roots) {
+            if (!root) continue;
+            for (auto child : CCArrayExt<CCNode*>(root->getChildren())) {
+                if (typeinfo_cast<FLAlertLayer*>(child) || typeinfo_cast<CCBlockLayer*>(child)) return true;
+            }
+        }
+        return false;
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -500, true);
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        if (!this->isVisible() || !this->getParent() || !this->getParent()->isVisible() || isBlocked()) {
+            return false;
+        }
+        CCRect bounds{{0.f, 0.f}, this->getContentSize()};
+        if (!bounds.containsPoint(this->convertTouchToNodeSpace(touch))) return false;
+
+        m_touchStart = touch->getLocation();
+        m_origin = this->getPosition();
+        m_dragged = false;
+        return true;
+    }
+
+    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
+        auto delta = touch->getLocation() - m_touchStart;
+        m_dragged = m_dragged || delta.getLength() > 8.f;
+        if (m_dragged) this->setPosition(keepOnScreen(m_origin + delta));
+    }
+
+    void ccTouchEnded(CCTouch*, CCEvent*) override {
+        if (m_dragged) {
+            Mod::get()->setSavedValue<float>("btn-x", this->getPositionX());
+            Mod::get()->setSavedValue<float>("btn-y", this->getPositionY());
+            return;
+        }
+
+        if (auto popup = DecoPopup::create()) popup->show();
+    }
+
+public:
+    static FloatingButton* create() {
+        auto button = new FloatingButton();
+        if (button->init()) {
+            button->autorelease();
+            return button;
+        }
+        delete button;
+        return nullptr;
+    }
+};
+
+class $modify(AutoDecoEditorUI, EditorUI) {
+    struct Fields {
+        FloatingButton* button = nullptr;
+    };
+
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorUI::init(editor)) return false;
+        deco::resetHistory();
+        m_fields->button = FloatingButton::create();
+        m_fields->button->setID("floating-button"_spr);
+        this->addChild(m_fields->button, 100);
+        return true;
+    }
+
+    void setButtonShown(bool shown) {
+        if (m_fields->button) m_fields->button->setVisible(shown);
+    }
+
+    void showUI(bool show) {
+        EditorUI::showUI(show);
+        setButtonShown(show);
+    }
+
+    void onPlaytest(CCObject* sender) {
+        EditorUI::onPlaytest(sender);
+        setButtonShown(false);
+    }
+
+    void onStopPlaytest(CCObject* sender) {
+        EditorUI::onStopPlaytest(sender);
+        setButtonShown(true);
+    }
+};
