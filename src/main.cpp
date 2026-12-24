@@ -1,12 +1,17 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 
 using namespace geode::prelude;
 
 namespace deco {
+
+constexpr int WHITE = 1011;
+constexpr int BLACK = 1010;
+constexpr int DECO_BLOCK = 211;
 
 inline Ref<CCArray> s_decos;
 inline Ref<CCArray> s_hidden;
@@ -16,31 +21,86 @@ void resetHistory() {
     s_hidden = CCArray::create();
 }
 
-std::vector<GameObject*> toVector(CCArray* array) {
-    std::vector<GameObject*> out;
-    if (array) {
-        for (auto obj : CCArrayExt<GameObject*>(array)) out.push_back(obj);
+// Normal spike -> recolourable deco spike with no hitbox.
+int decoSpikeFor(int id) {
+    switch (id) {
+        case 8: return 1889;    // full
+        case 39: return 1890;   // half
+        case 103: return 1891;  // small
+        case 392: return 1892;  // tiny
+        default: return 0;
     }
-    return out;
-}
-
-std::vector<GameObject*> selection() {
-    auto ui = EditorUI::get();
-    return ui ? toVector(ui->getSelectedObjects()) : std::vector<GameObject*>{};
-}
-
-int toInt(std::string_view text, int fallback = 0) {
-    return utils::numFromString<int>(text).unwrapOr(fallback);
 }
 
 bool isBlock(GameObject* obj) {
     auto type = obj->m_objectType;
-    return type == GameObjectType::Solid || type == GameObjectType::Slope ||
-           type == GameObjectType::Breakable;
+    return type == GameObjectType::Solid || type == GameObjectType::Breakable;
 }
 
 bool isCollidable(GameObject* obj) {
-    return isBlock(obj) || obj->m_objectType == GameObjectType::Hazard;
+    return isBlock(obj) || obj->m_objectType == GameObjectType::Slope ||
+           obj->m_objectType == GameObjectType::Hazard;
+}
+
+bool isBlack(GameObject* obj) {
+    auto color = obj->m_baseColor;
+    if (!color) return false;
+    return (color->m_colorID ? color->m_colorID : color->m_defaultColorID) == BLACK;
+}
+
+// Grid of existing deco and black objects, so big levels stay fast.
+using Cell = std::pair<int, int>;
+using Grid = std::map<Cell, std::vector<GameObject*>>;
+
+int cellOf(float value) {
+    return static_cast<int>(std::floor(value / 30.f));
+}
+
+Grid buildGrid(CCArray* objects) {
+    Grid grid;
+    for (auto obj : CCArrayExt<GameObject*>(objects)) {
+        if (obj->m_isHide) continue;
+        bool black = isBlack(obj);
+        if (!black && obj->m_objectType != GameObjectType::Decoration) continue;
+
+        auto pos = obj->getPosition();
+        CCRect area{pos.x, pos.y, 0.f, 0.f};
+        if (black) area = obj->getObjectRect();
+
+        int startX = cellOf(area.getMinX()), startY = cellOf(area.getMinY());
+        int endX = std::min(cellOf(area.getMaxX()), startX + 100);
+        int endY = std::min(cellOf(area.getMaxY()), startY + 100);
+        for (int x = startX; x <= endX; ++x) {
+            for (int y = startY; y <= endY; ++y) grid[{x, y}].push_back(obj);
+        }
+    }
+    return grid;
+}
+
+bool isCovered(GameObject* target, Grid const& grid) {
+    CCRect rect = target->getObjectRect();
+    auto center = target->getPosition();
+
+    for (int x = cellOf(rect.getMinX() - 8.f); x <= cellOf(rect.getMaxX() + 8.f); ++x) {
+        for (int y = cellOf(rect.getMinY() - 8.f); y <= cellOf(rect.getMaxY() + 8.f); ++y) {
+            auto found = grid.find({x, y});
+            if (found == grid.end()) continue;
+
+            for (auto other : found->second) {
+                auto pos = other->getPosition();
+                bool samePlace = std::fabs(pos.x - center.x) < 8.f && std::fabs(pos.y - center.y) < 8.f;
+                bool inside = std::fabs(pos.x - rect.getMidX()) < rect.size.width * .4f &&
+                              std::fabs(pos.y - rect.getMidY()) < rect.size.height * .4f;
+                bool underBlack = isBlack(other) && other->getObjectRect().containsPoint(center);
+                if (samePlace || inside || underBlack) return true;
+            }
+        }
+    }
+    return false;
+}
+
+int toInt(std::string_view text) {
+    return utils::numFromString<int>(text).unwrapOr(0);
 }
 
 using Props = std::map<int, std::string>;
@@ -71,42 +131,37 @@ void fitToHitbox(Props& props, CCRect const& rect) {
     props[129] = fmt::format("{}", rect.size.height / 30.f);
 }
 
-std::string error(std::string const& reason) {
-    return fmt::format("<cr>Error:</c> {}\nNothing was changed.", reason);
-}
-
-std::string convert(std::vector<GameObject*> const& source, int channel) {
+std::string convertLevel() {
     auto editor = LevelEditorLayer::get();
-    int steep = Mod::get()->getSavedValue<int>("slope45", 0);
-    int gentle = Mod::get()->getSavedValue<int>("slope22", 0);
+    auto grid = buildGrid(editor->m_objects);
     std::vector<std::pair<GameObject*, std::string>> plan;
 
-    for (auto obj : source) {
-        if (obj->m_isHide || !isBlock(obj)) continue;
+    for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+        int spike = decoSpikeFor(obj->m_objectID);
+        if (obj->m_isHide || (!spike && !isBlock(obj))) continue;
+        if (isBlack(obj) || isCovered(obj, grid)) continue;
 
-        CCRect rect = obj->getObjectRect();
         auto props = parse(obj->getSaveString(editor));
-        if (!props.contains(1)) return error("A block could not be read.");
+        if (!props.contains(1)) return "A block could not be read. Nothing was changed.";
 
-        if (obj->m_objectType == GameObjectType::Slope) {
-            auto [shortSide, longSide] = std::minmax(rect.size.width, rect.size.height);
-            bool isGentle = longSide > shortSide * 1.5f;
-            int id = isGentle ? gentle : steep;
-            if (id <= 0) return error(isGentle ? "Set the 22 slope deco first." : "Set the 45 slope deco first.");
-            props[1] = std::to_string(id);
+        if (spike) {
+            // Same position, rotation, flip and scale; only the ID changes.
+            props[1] = std::to_string(spike);
         }
         else {
-            props[1] = "211";
+            props[1] = std::to_string(DECO_BLOCK);
             float angle = std::fabs(std::fmod(obj->getRotation(), 90.f));
-            if (angle < .5f || angle > 89.5f) fitToHitbox(props, rect);
+            if (angle < .5f || angle > 89.5f) fitToHitbox(props, obj->getObjectRect());
         }
 
-        for (int key : {22, 41, 42, 43, 44, 121, 135}) props.erase(key);
-        props[21] = std::to_string(channel);
+        // Drop HSV, hidden and old colour settings, then paint it white.
+        for (int key : {41, 42, 43, 44, 121, 135}) props.erase(key);
+        props[21] = std::to_string(WHITE);
+        props[22] = std::to_string(WHITE);
         plan.emplace_back(obj, serialize(props));
     }
 
-    if (plan.empty()) return error("No visible blocks found.");
+    if (plan.empty()) return "Nothing left to decorate.";
 
     std::vector<GameObject*> created;
     for (auto const& [obj, data] : plan) {
@@ -117,7 +172,7 @@ std::string convert(std::vector<GameObject*> const& source, int channel) {
         if (!deco || isCollidable(deco)) {
             if (deco) editor->removeObject(deco, true);
             for (auto made : created) editor->removeObject(made, true);
-            return error("A deco block could not be placed. Check the object limit and slope decos.");
+            return "Could not place deco (object limit?). Nothing was changed.";
         }
         created.push_back(deco);
     }
@@ -127,121 +182,30 @@ std::string convert(std::vector<GameObject*> const& source, int channel) {
         obj->m_isHide = true;
         s_hidden->addObject(obj);
     }
-    return fmt::format("Converted <cg>{}</c> block(s).", created.size());
-}
-
-std::string convertSelected(int channel) {
-    auto selected = selection();
-    if (selected.empty()) return error("Select some blocks first.");
-    return convert(selected, channel);
-}
-
-std::string convertLevel(int channel) {
-    return convert(toVector(LevelEditorLayer::get()->m_objects), channel);
+    return fmt::format("Decorated <cg>{}</c> object(s).", created.size());
 }
 
 std::string undo() {
     if (s_decos->count() == 0) return "Nothing to undo.";
 
     auto editor = LevelEditorLayer::get();
-    if (auto ui = EditorUI::get()) ui->deselectAll();
-
     for (auto obj : CCArrayExt<GameObject*>(s_hidden)) obj->m_isHide = false;
     for (auto obj : CCArrayExt<GameObject*>(s_decos)) {
         if (editor->m_objects->containsObject(obj)) editor->removeObject(obj, true);
     }
 
     resetHistory();
-    return "Conversion undone.";
-}
-
-std::string setSlope(char const* key) {
-    auto selected = selection();
-    if (selected.size() != 1) return "Select exactly one white deco slope.";
-
-    auto obj = selected.front();
-    if (isCollidable(obj)) return "That one has a hitbox. Pick a <cy>deco</c> slope.";
-
-    Mod::get()->setSavedValue<int>(key, obj->m_objectID);
-    return fmt::format("Saved object {}.", obj->m_objectID);
+    return "Deco removed.";
 }
 
 }
-
-class DecoPopup : public geode::Popup {
-protected:
-    TextInput* m_channel = nullptr;
-
-    template <class F>
-    void addButton(CCMenu* menu, char const* label, CCPoint position, F action) {
-        auto sprite = ButtonSprite::create(label, "goldFont.fnt", "GJ_button_01.png", .8f);
-        sprite->setScale(.75f);
-        auto button = CCMenuItemExt::createSpriteExtra(sprite, [action](auto) { action(); });
-        button->setPosition(position);
-        menu->addChild(button);
-    }
-
-    static void report(std::string const& message) {
-        FLAlertLayer::create("Auto Deco", message, "OK")->show();
-    }
-
-    void saveChannel() {
-        Mod::get()->setSavedValue<std::string>("decochannel", std::string(m_channel->getString()));
-    }
-
-    int channel() {
-        saveChannel();
-        return std::clamp(deco::toInt(m_channel->getString(), 1), 1, 999);
-    }
-
-    bool init() {
-        if (!Popup::init(360.f, 250.f)) return false;
-        this->setTitle("Auto Deco");
-
-        m_channel = TextInput::create(110.f, "-", "bigFont.fnt");
-        m_channel->setFilter("0123456789");
-        m_channel->setMaxCharCount(3);
-        m_channel->setString(Mod::get()->getSavedValue<std::string>("decochannel", "1"));
-        m_channel->setLabel("Colour Channel");
-        m_channel->setPosition({180.f, 175.f});
-        m_mainLayer->addChild(m_channel);
-
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
-        m_mainLayer->addChild(menu);
-
-        addButton(menu, "Selected", {100.f, 125.f}, [this] { report(deco::convertSelected(channel())); });
-        addButton(menu, "Whole Level", {255.f, 125.f}, [this] { report(deco::convertLevel(channel())); });
-        addButton(menu, "Set 45 Slope", {100.f, 80.f}, [] { report(deco::setSlope("slope45")); });
-        addButton(menu, "Set 22 Slope", {260.f, 80.f}, [] { report(deco::setSlope("slope22")); });
-        addButton(menu, "Undo", {180.f, 35.f}, [] { report(deco::undo()); });
-
-        handleTouchPriority(this);
-        return true;
-    }
-
-public:
-    void onClose(CCObject* sender) override {
-        saveChannel();
-        Popup::onClose(sender);
-    }
-
-    static DecoPopup* create() {
-        auto popup = new DecoPopup();
-        if (popup->init()) {
-            popup->autorelease();
-            return popup;
-        }
-        delete popup;
-        return nullptr;
-    }
-};
 
 class FloatingButton : public CCLayer {
 protected:
     CCPoint m_touchStart;
     CCPoint m_origin;
     bool m_dragged = false;
+    std::chrono::steady_clock::time_point m_pressed;
 
     bool init() override {
         if (!CCLayer::init()) return false;
@@ -297,6 +261,7 @@ protected:
         m_touchStart = touch->getLocation();
         m_origin = this->getPosition();
         m_dragged = false;
+        m_pressed = std::chrono::steady_clock::now();
         return true;
     }
 
@@ -310,10 +275,13 @@ protected:
         if (m_dragged) {
             Mod::get()->setSavedValue<float>("btn-x", this->getPositionX());
             Mod::get()->setSavedValue<float>("btn-y", this->getPositionY());
+            return;
         }
-        else if (auto popup = DecoPopup::create()) {
-            popup->show();
-        }
+
+        if (auto ui = EditorUI::get()) ui->deselectAll();
+        bool held = std::chrono::steady_clock::now() - m_pressed > std::chrono::milliseconds(600);
+        auto message = held ? deco::undo() : deco::convertLevel();
+        FLAlertLayer::create("Auto Deco", message, "OK")->show();
     }
 
 public:
