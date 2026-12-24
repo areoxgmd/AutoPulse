@@ -1,17 +1,9 @@
 {
-	"geode": "$GEODE_VERSION",
-	"gd": {
-		"win": "2.2081",
-		"android": "2.2081",
-		"mac": "2.2081",
-		"ios": "2.2081"
-	},
-	"id": "$MOD_ID",
-	"name": "$MOD_NAME",
-	"version": "$MOD_VERSION",
-	"developer": "$MOD_DEVELOPER",
-	"description": "$MOD_DESCRIPTION",
-	"dependencies": {
-		"geode.node-ids": ">=v1.23.3"
-	}
+    "geode": "6.1.0",
+    "gd": { "android": "2.2091" },
+    "id": "daviegunz21.deco-pulse",
+    "name": "Deco & Pulse Tools",
+    "version": "v1.0.0",
+    "developer": "areoxgmd",
+    "description": "Automatically add decoration to your level to make it all a bit easier, also add custom pulses.."
 }
